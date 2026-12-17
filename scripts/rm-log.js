@@ -70,7 +70,7 @@ async function attachImages(ev, paths) {
     const ext = extname(file).toLowerCase()
     if (!MIME[ext]) fail(`${file}: only ${Object.keys(MIME).join(' ')} images`)
     const path = `${ev.evaluation_id || ev.material_id}/${ev.id}/${randomUUID()}${ext}`
-    must(await supa.storage.from('rm-evidence').upload(path, readFileSync(file), { contentType: MIME[ext] }))
+    must(await supa.storage.from('rm-evidence').upload(path, readFileSync(file), { contentType: MIME[ext], cacheControl: '31536000' }))
     must(await supa.from('rm_evidence').insert({ event_id: ev.id, path, file_name: basename(file) }))
     console.log(`Attached ${basename(file)}`)
   }

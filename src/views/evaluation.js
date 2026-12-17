@@ -9,7 +9,7 @@ import { parseDoc, issuesOf, tally, toEnglish, cellGap, plain, listTree } from '
 import { cmpTable, legacyTable, tickSummary } from '../../lib/cmp.js'
 import { stampToStages } from '../../lib/parse.js'
 import { COLUMN, setStage, saveFields, addEntry, deleteEntry, addImages, deleteImage, logSent, setReceived, setQcResult, setDecisionDate } from '../edits.js'
-import { evidenceUrls, fileUrl } from '../data.js'
+import { evidenceUrls, fileUrl, linkStale } from '../data.js'
 import { chatPrompt, puMessage, facts, DEFAULT_ROOT } from '../handoff.js'
 import { printEvaluation } from '../print.js'
 import { lookPanel, formDialog, sentDialog, dateField, expiryWord } from './tools.js'
@@ -452,8 +452,9 @@ function documentsTab(r) {
   if (!pick) viewer = `<div class="fe-empty"><b>No documents recorded for this evaluation.</b><p>The scan lists what's in its Document\\YYMMDD\\ folders.</p></div>`
   else if (!canShow(pick)) viewer = `<div class="fe-empty"><b>${esc(pick.name)}</b><p>This file is only on the work PC. The scan uploads each candidate's latest Selection Form and CoA; older documents stay in the folder.</p></div>`
   else {
+    if (linkStale(ui.fileSrc[pick.path])) delete ui.fileSrc[pick.path]
     const src = isDesktop() ? `vetted-file://doc/${encodeURIComponent(pick.rel)}` : ui.fileSrc[pick.path]
-    if (!src && !isDesktop()) loadFileSrc(pick.path)
+    if (!src && !isDesktop()) loadFileSrc(pick.path, pick.mtime)
     viewer = src ? `<div class="pdf-wrap"><p class="pdf-loading">${icon('sync', 16)} Opening ${esc(pick.name.replace(/^\d{6}\s+/, ''))}…</p><iframe class="pdf-frame" src="${esc(src)}" title="${esc(pick.name)}"></iframe></div>` : `<div class="fe-empty">${icon('sync', 18)} Loading ${esc(pick.name)}…</div>`
   }
   const byDate = {}
@@ -470,10 +471,10 @@ function documentsTab(r) {
       <div class="pdf">${viewer}</div>
     </div>`
 }
-async function loadFileSrc(path) {
+async function loadFileSrc(path, ver) {
   if (path in ui.fileSrc) return
   ui.fileSrc[path] = null
-  try { ui.fileSrc[path] = await fileUrl(path); hooks.render() } catch (e) { toast(e.message) }
+  try { ui.fileSrc[path] = await fileUrl(path, ver); hooks.render() } catch (e) { toast(e.message) }
 }
 
 // Signed links for evidence thumbnails not loaded yet.
@@ -481,6 +482,7 @@ async function loadFileSrc(path) {
 // (capped at 3 tries per image so a missing file cannot loop).
 const urlTries = {}
 async function loadUrls(r) {
+  for (const p in ui.urls) if (ui.urls[p] && linkStale(ui.urls[p])) delete ui.urls[p]
   const need = r.events.flatMap(ev => evidenceOf(ev.id)).map(x => x.path).filter(p => !(p in ui.urls) && (urlTries[p] || 0) < 3)
   if (!need.length) return
   need.forEach(p => { ui.urls[p] = ''; urlTries[p] = (urlTries[p] || 0) + 1 })

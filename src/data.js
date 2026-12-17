@@ -102,9 +102,27 @@ export const purgeFiles = async paths => { if (paths.length) await supa.storage.
 // ── Request evidence images (private bucket, members only) ──
 const BUCKET = 'rm-evidence'
 const extOf = f => (f.name?.match(/\.([a-z0-9]{1,5})$/i)?.[1] || f.type.split('/')[1] || 'png').toLowerCase()
-export async function addEvidence(ev, file) {
+// Screenshots and photos go up as JPEG with the long side at most 1600 px
+// (smaller originals keep their own format), and are cached a year by the
+// browser: a path never gets new content.
+const MAX_SIDE = 1600
+async function shrinkImage(file) {
+  if (!/^image\/(png|jpe?g|webp|bmp)$/i.test(file.type || '') || typeof createImageBitmap !== 'function') return file
+  try {
+    const bmp = await createImageBitmap(file)
+    const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height))
+    const w = Math.round(bmp.width * k), h = Math.round(bmp.height * k)
+    const c = document.createElement('canvas'); c.width = w; c.height = h
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(bmp, 0, 0, w, h); bmp.close?.()
+    const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85))
+    if (!blob || (k === 1 && blob.size >= file.size)) return file
+    return new File([blob], (file.name || 'image').replace(/\.[a-z0-9]{1,5}$/i, '') + '.jpg', { type: 'image/jpeg' })
+  } catch { return file }
+}
+export async function addEvidence(ev, original) {
+  const file = await shrinkImage(original)
   const path = `${ev.evaluation_id || ev.material_id}/${ev.id}/${crypto.randomUUID()}.${extOf(file)}`
-  must(await supa.storage.from(BUCKET).upload(path, file, { contentType: file.type || 'image/png' }))
+  must(await supa.storage.from(BUCKET).upload(path, file, { contentType: file.type || 'image/png', cacheControl: '31536000' }))
   return must(await supa.from('rm_evidence').insert({ event_id: ev.id, path, file_name: file.name || null }).select('*').single())
 }
 export async function deleteEvidence(row) {
@@ -114,17 +132,56 @@ export async function deleteEvidence(row) {
 // with its data instead (setViewUrls).
 let viewUrls = null
 export const setViewUrls = map => { viewUrls = map }
+//
+// Signed links live 7 days and are kept in localStorage, reused until a day
+// is left: the same URL each time lets the browser answer from its own cache
+// instead of downloading the file again (Supabase egress).
+const SIGN_SECS = 7 * 86400, MIN_LEFT = 86400e3, LS_KEY = 'vetted.signed.v1'
+let signed = null
+const signedStore = () => {
+  if (signed) return signed
+  try { signed = JSON.parse(localStorage.getItem(LS_KEY)) || {} } catch { signed = {} }
+  const now = Date.now()
+  for (const k in signed) if (!(signed[k].exp - now > MIN_LEFT)) delete signed[k]
+  return signed
+}
+const saveSigned = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(signed)) } catch {} }
+const cachedLink = key => { const e = signedStore()[key]; return e && e.exp - Date.now() > MIN_LEFT ? e.url : null }
+const keepLink = (key, url) => { signedStore()[key] = { url, exp: Date.now() + SIGN_SECS * 1000 } }
+// True when a link is gone or about to go (read from the token's own exp).
+export function linkStale(url) {
+  const t = /[?&]token=([^&]+)/.exec(url || '')?.[1]
+  if (!t) return false
+  try {
+    const exp = JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp
+    return exp * 1000 - Date.now() < 60e3
+  } catch { return false }
+}
+
 export async function evidenceUrls(paths) {
   if (!paths.length) return {}
   if (viewUrls) return Object.fromEntries(paths.filter(p => viewUrls[p]).map(p => [p, viewUrls[p]]))
-  const data = must(await supa.storage.from(BUCKET).createSignedUrls(paths, 3600))
-  return Object.fromEntries(data.filter(x => x.signedUrl).map(x => [x.path, x.signedUrl]))
+  const out = {}, need = []
+  for (const p of paths) { const u = cachedLink(`e:${p}`); if (u) out[p] = u; else need.push(p) }
+  if (need.length) {
+    const data = must(await supa.storage.from(BUCKET).createSignedUrls(need, SIGN_SECS))
+    for (const x of data) if (x.signedUrl) { out[x.path] = x.signedUrl; keepLink(`e:${x.path}`, x.signedUrl) }
+    saveSigned()
+  }
+  return out
 }
 
 // ── Stored documents (Selection Form + CoA scans uploaded by the scan) ──
-export async function fileUrl(path) {
+// ver = the file's mtime: a CoA re-uploaded over the same path gets a new link,
+// so the browser does not show its cached old copy.
+export async function fileUrl(path, ver = '') {
   if (viewUrls) return viewUrls[`files/${path}`] ?? null
-  return must(await supa.storage.from('rm-files').createSignedUrl(path, 3600)).signedUrl
+  const key = `f:${path}|${ver}`
+  const hit = cachedLink(key)
+  if (hit) return hit
+  const url = must(await supa.storage.from('rm-files').createSignedUrl(path, SIGN_SECS)).signedUrl
+  keepLink(key, url); saveSigned()
+  return url
 }
 
 // ── Manager view link ──
